@@ -11,6 +11,10 @@ Endpoints (all JSON unless noted):
     POST   /v1/scores/{id}/transport/play   {measure: n, mode: play|next|replay|seek}
     POST   /v1/scores/{id}/transport/stop   release everything held
     GET    /v1/scores/{id}/transport        position + held keys
+    PUT    /v1/scores/{id}/follow           append follow-along JSON bytes
+    POST   /v1/scores/{id}/follow/finish    close the follow-along array
+    GET    /v1/scores/{id}/follow           groups received + score location
+    PUT    /v1/scores/{id}/follow/groups/{n}  correct a received group
     DELETE /v1/scores/{id}                  forget the score
 
 Measure numbers are 1-based positions in the score (11 for the eighth
@@ -28,12 +32,14 @@ from typing import Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 from .errors import MusicXMLError, RequestError
+from .follow import FollowError, FollowParser, Follower, decode_correction, keys_key
 from .musicxml import MusicXMLStreamParser
-from .player import Transport, fresh_measure_events
+from .player import Transport, fresh_measure_events, legato_groups
 from .storage import ScoreStore, StoreRegistry
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _MAX_BODY = 64 * 1024 * 1024
+_MAX_FOLLOW_BODY = 16 * 1024 * 1024
 _STREAM_CHUNK = 64 * 1024
 
 
@@ -48,19 +54,123 @@ class ScoreSession:
         self.parser = MusicXMLStreamParser(
             self._on_measure, self._on_declared
         )
+        self.follower = Follower(store)
+        self.follow_parser = FollowParser(self._on_follow_group)
         self.error: Optional[MusicXMLError] = None
         self.finished = False
         self.declared: Optional[int] = None
         self.bytes_received = 0
         self._ordinal = 0
+        self._group_id = 0
+        self._follow_held = None
 
     # -- parser callbacks ---------------------------------------------
     def _on_measure(self, measure) -> None:
         stored = self.store.add_measure(measure)
         self._ordinal = stored.ordinal
+        self._index_measure_groups(stored)
+
+    def _index_measure_groups(self, measure) -> None:
+        """Record the measure's key-down groups for follow-along matching.
+
+        Groups are rendered legato from the beginning of the score, so a tie
+        carried over the barline yields no key-down at time 0.  Only the
+        previous measure's held set is needed, never a whole-score buffer.
+        """
+        groups, self._follow_held = legato_groups(measure, self._follow_held)
+        for time, keys in groups:
+            self._group_id += 1
+            self.store.add_score_group(
+                self._group_id, measure.ordinal, time, keys_key(keys)
+            )
 
     def _on_declared(self, count: int) -> None:
         self.declared = count
+
+    # -- follow-along ---------------------------------------------------
+    def _on_follow_group(self, keys) -> None:
+        # Called while the follow parser runs, inside feed_follow's lock.
+        self.follower.add_group(keys_key(keys))
+
+    def feed_follow(self, data: bytes) -> None:
+        with self.lock:
+            if not self.finished:
+                raise RequestError(
+                    409,
+                    "score_not_ready",
+                    "the score must be fully uploaded before it can be followed",
+                )
+            if self.follower.error is not None:
+                raise self.follower.error
+            if self.follower.complete:
+                raise RequestError(
+                    409, "follow_finished", "the follow-along array is already complete"
+                )
+            try:
+                self.follow_parser.feed(data)
+            except FollowError as exc:
+                self.follower.error = exc
+                raise
+
+    def finish_follow(self) -> None:
+        with self.lock:
+            if not self.finished:
+                raise RequestError(
+                    409,
+                    "score_not_ready",
+                    "the score must be fully uploaded before it can be followed",
+                )
+            if self.follower.error is not None:
+                raise self.follower.error
+            if self.follower.complete:
+                return
+            try:
+                self.follow_parser.finish()
+            except FollowError as exc:
+                self.follower.error = exc
+                raise
+            self.follower.complete = True
+
+    def follow_status(self) -> dict:
+        with self.lock:
+            payload = {"score_id": self.id}
+            payload.update(self.follower.status())
+            payload["score_group_count"] = self.store.score_group_count()
+            payload["score_complete"] = self.finished and self.error is None
+            payload["measures_ready"] = self.store.count()
+            return payload
+
+    def correct_follow_group(self, ordinal: int, body: bytes) -> dict:
+        """Teacher correction of one received group (numbering from 1).
+
+        If the body carries ``revision``, the update is conditional: when the
+        stream has moved on (a group appended, another correction made) the
+        request answers 409 and the teacher can retry, so a correction never
+        silently overwrites a fresher one.
+        """
+        with self.lock:
+            if not self.finished:
+                raise RequestError(
+                    409,
+                    "score_not_ready",
+                    "the score must be fully uploaded before it can be followed",
+                )
+            keys, expected = decode_correction(body)
+            if ordinal < 1 or ordinal > self.follower.received:
+                raise RequestError(
+                    404,
+                    "group_not_found",
+                    "group %d has not been received yet" % ordinal,
+                )
+            if not self.follower.replace_group(
+                ordinal, keys_key(keys), self.follower.version if expected is None else expected
+            ):
+                raise RequestError(
+                    409,
+                    "conflict",
+                    "the follow-along stream changed; fetch it again and retry",
+                )
+            return self.follow_status()
 
     # -- upload --------------------------------------------------------
     def feed(self, data: bytes) -> None:
@@ -342,6 +452,23 @@ class Handler(BaseHTTPRequestHandler):
             self._route_inner(method, parts, query)
         except RequestError as exc:
             self._error(exc.status, exc.code, exc.message)
+        except FollowError as exc:
+            score_id = parts[2] if len(parts) > 2 else None
+            location = None
+            if score_id:
+                try:
+                    location = self.registry.get(score_id).follow_status()
+                except RequestError:
+                    pass
+            self._send(
+                422,
+                {
+                    "error": exc.as_dict(),
+                    "score_id": score_id,
+                    "follow": location,
+                },
+                close=True,
+            )
         except MusicXMLError as exc:
             score_id = parts[2] if len(parts) > 2 else None
             measures_ready = 0
@@ -362,6 +489,18 @@ class Handler(BaseHTTPRequestHandler):
                 close=True,
             )
 
+    def _finish_follow(self, session: "ScoreSession") -> None:
+        """Close the follow array.  A failure still reports the last location."""
+        try:
+            session.finish_follow()
+        except FollowError as exc:
+            payload = session.follow_status()
+            payload["error"] = exc.as_dict()
+            payload["stopped"] = True
+            self._send(422, payload, close=True)
+            return
+        self._send(200, session.follow_status())
+
     def _route_inner(self, method: str, parts, query) -> None:
         # /v1/scores
         if parts[:2] != ["v1", "scores"]:
@@ -379,6 +518,7 @@ class Handler(BaseHTTPRequestHandler):
                     "score_id": session.id,
                     "stream_url": "/v1/scores/%s/stream" % session.id,
                     "finish_url": "/v1/scores/%s/finish" % session.id,
+                    "follow_url": "/v1/scores/%s/follow" % session.id,
                 },
             )
             return
@@ -502,6 +642,43 @@ class Handler(BaseHTTPRequestHandler):
         if rest == ["transport", "stop"] and method == "POST":
             result = session.play(0, "stop")
             self._send(200, {"score_id": score_id, **result})
+            return
+
+        # -- follow-along ------------------------------------------------
+        # The body is consumed incrementally: a group is matched the moment
+        # its closing ] arrives, and nothing is buffered per request.
+        if rest == ["follow"] and method == "PUT":
+            final = query.get("final", ["0"])[0] in ("1", "true", "yes")
+            received = 0
+            for piece in self._body_chunks():
+                received += len(piece)
+                session.feed_follow(piece)
+            if final:
+                self._finish_follow(session)
+                return
+            payload = session.follow_status()
+            payload["received"] = received
+            self._send(200, payload)
+            return
+
+        if rest == ["follow"] and method == "GET":
+            self._send(200, session.follow_status())
+            return
+
+        if rest == ["follow", "finish"] and method == "POST":
+            self._read_body(limit=0)
+            self._finish_follow(session)
+            return
+
+        if len(rest) == 3 and rest[:2] == ["follow", "groups"] and method == "PUT":
+            try:
+                ordinal = int(rest[2])
+            except ValueError:
+                raise RequestError(400, "bad_group", "group must be an integer")
+            if ordinal < 1:
+                raise RequestError(400, "bad_group", "groups are numbered from 1")
+            body = self._read_body(limit=64 * 1024)
+            self._send(200, session.correct_follow_group(ordinal, body))
             return
 
         if rest == [] and method == "DELETE":

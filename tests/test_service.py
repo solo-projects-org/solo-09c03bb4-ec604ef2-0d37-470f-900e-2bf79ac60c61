@@ -624,5 +624,328 @@ class ServiceTests(ServerTestCase):
         self.assertEqual([m["measure"] for m in page["measures"]], [4, 5, 6])
 
 
+# ---------------------------------------------------------------------------
+# Follow-along
+# ---------------------------------------------------------------------------
+
+# The score fixture's key-down groups, in order (measure, time, keys):
+#   1:0 [60]  1:4 [62]  2:0 [64]  2:4 [65]  3:0 [64]  3:4 [67]
+#   4:0 [69]  4:4 [69]  5:0 [71]  5:4 [72]  6:0 [48,72] 6:4 [74]
+#   7:0 [52,76] 7:2 [76] 8:0 [55]
+# Note 76 occurs once and 69 twice, so the fixture exercises both unique and
+# non-unique landings.
+
+
+class FollowScannerTests(unittest.TestCase):
+    def scan(self, data, chunk=0):
+        from app.follow import FollowParser, keys_key
+
+        groups = []
+        parser = FollowParser(lambda keys: groups.append(keys_key(keys)))
+        if chunk <= 0:
+            parser.feed(data)
+        else:
+            for i in range(0, len(data), chunk):
+                parser.feed(data[i:i + chunk])
+        parser.finish()
+        return groups
+
+    def test_any_chunking_gives_the_same_groups(self):
+        data = b'[[60, 64], [62], [48,72]]'
+        baseline = self.scan(data)
+        self.assertEqual(baseline, ["60,64", "62", "48,72"])
+        for chunk in (1, 2, 3, 5, 7, len(data)):
+            self.assertEqual(self.scan(data, chunk), baseline, chunk)
+
+    def test_group_complete_before_the_array_ends(self):
+        from app.follow import FollowParser
+
+        groups = []
+        parser = FollowParser(lambda keys: groups.append(list(keys)))
+        parser.feed(b'[[60]')
+        self.assertEqual(groups, [[60]])  # emitted as soon as ] is consumed
+        parser.feed(b',[62]]')
+        self.assertEqual(groups, [[60], [62]])
+        self.assertTrue(parser.complete)
+
+    def test_invalid_input_is_rejected_with_its_group(self):
+        from app.follow import FollowError
+
+        cases = [
+            (b"[[60,60]]", "invalid_group", 1),
+            (b"[[]]", "invalid_group", 1),
+            (b"[[128]]", "invalid_key", 1),
+            (b"[[-1]]", "invalid_key", 1),
+            (b"[[1.5]]", "invalid_key", 1),
+            (b"[[true]]", "invalid_group", 1),
+            (b"[60]", "bad_json", 1),
+            (b"[[60]] x", "bad_json", 2),
+            (b"[[60] [62]]", "bad_json", 2),
+            (b"[[60],[62]", "truncated", 3),
+        ]
+        for data, code, group in cases:
+            parser = None
+            with self.assertRaises(FollowError) as ctx:
+                from app.follow import FollowParser
+
+                parser = FollowParser(lambda keys: None)
+                parser.feed(data)
+                parser.finish()
+            self.assertEqual(ctx.exception.code, code, data)
+            self.assertEqual(ctx.exception.group, group, data)
+
+    def test_invalid_utf8(self):
+        from app.follow import FollowError, FollowParser
+
+        parser = FollowParser(lambda keys: None)
+        with self.assertRaises(FollowError) as ctx:
+            parser.feed(b'[[60],[6\xff]]')
+        self.assertEqual(ctx.exception.code, "invalid_encoding")
+
+    def test_split_multibyte_character_is_decoded_not_misread(self):
+        from app.follow import FollowError, FollowParser
+
+        parser = FollowParser(lambda keys: None)
+        data = "[[60]]　".encode("utf-8")  # U+3000, three bytes
+        parser.feed(data[:-1])
+        with self.assertRaises(FollowError) as ctx:
+            parser.feed(data[-1:])  # the character completes here
+        # Decoded cleanly, then rejected as JSON - never an encoding error.
+        self.assertEqual(ctx.exception.code, "bad_json")
+
+
+class FollowServiceTests(ServerTestCase):
+    def ready_score(self):
+        sid = self.new_score()
+        self.upload(sid, load("eight.xml"))
+        self.finish(sid)
+        return sid
+
+    def follow(self, sid, data=None, final=False):
+        path = "/v1/scores/%s/follow" % sid
+        if final:
+            path += "?final=1"
+        return self.request("PUT", path, data=data or b"")
+
+    def follow_get(self, sid):
+        return self.request("GET", "/v1/scores/%s/follow" % sid)
+
+    def correct(self, sid, group, keys):
+        return self.request(
+            "PUT",
+            "/v1/scores/%s/follow/groups/%d" % (sid, group),
+            data=json.dumps(keys).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+
+    def test_follow_requires_a_finished_score(self):
+        sid = self.new_score()
+        status, body = self.follow(sid, b"[[60]]")
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"]["code"], "score_not_ready")
+
+    def test_start_from_the_middle_of_a_measure(self):
+        sid = self.ready_score()
+        status, body = self.follow(sid, b"[[76]]")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "matched")
+        self.assertEqual((body["measure"], body["time"]), (7, 2))
+        self.assertEqual(body["groups_received"], 1)
+
+    def test_measure_and_time_are_the_only_landing(self):
+        sid = self.ready_score()
+        status, body = self.follow(sid, b"[[60]")
+        self.assertEqual((body["measure"], body["time"]), (1, 0))
+        status, body = self.follow(sid, b",[62]]")
+        self.assertEqual((body["measure"], body["time"]), (1, 4))
+        self.assertEqual(body["groups_received"], 2)
+
+    def test_more_than_one_landing_reports_no_position(self):
+        sid = self.ready_score()
+        # 69 occurs at 4:0 and 4:4.
+        status, body = self.follow(sid, b"[[69]")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "ambiguous")
+        self.assertEqual(body["candidates"], 2)
+        self.assertNotIn("measure", body)
+        self.assertNotIn("time", body)
+        status, body = self.follow(sid, b",[69]]")
+        self.assertEqual(body["state"], "matched")
+        self.assertEqual((body["measure"], body["time"]), (4, 4))
+
+    def test_one_score_group_may_be_missed(self):
+        sid = self.ready_score()
+        status, body = self.follow(sid, b"[[69],[71]]")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "matched")
+        self.assertEqual((body["measure"], body["time"]), (5, 0))
+
+    def test_two_missed_groups_are_a_mismatch(self):
+        sid = self.ready_score()
+        status, body = self.follow(sid, b"[[69],[71],[74]]")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "mismatch")
+        self.assertEqual(body["first_mismatch_group"], 3)
+
+    def test_mismatch_is_reported_and_receiving_continues(self):
+        sid = self.ready_score()
+        status, body = self.follow(sid, b"[[60]")
+        self.assertEqual(body["state"], "matched")
+        status, body = self.follow(sid, b",[70]")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "mismatch")
+        self.assertEqual(body["groups_received"], 2)
+        self.assertEqual(body["first_mismatch_group"], 2)
+        # Still receiving: the next group is accepted, and the run that
+        # started at the still-correct group 1 is not resurrected.
+        status, body = self.follow(sid, b",[62]]")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["groups_received"], 3)
+        self.assertEqual(body["state"], "mismatch")
+        self.assertEqual(body["first_mismatch_group"], 2)
+
+    def test_teacher_correction_replays_every_stored_group(self):
+        sid = self.ready_score()
+        self.follow(sid, b"[[60],[70],[62]]")
+        _, body = self.follow_get(sid)
+        self.assertEqual(body["first_mismatch_group"], 2)
+        # Fixing only group 2 is not enough: group 3 is wrong as well.
+        status, body = self.correct(sid, 2, [62])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "mismatch")
+        self.assertEqual(body["first_mismatch_group"], 3)
+        # Fixing the later group re-aligns everything after it.
+        status, body = self.correct(sid, 3, [64])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "matched")
+        self.assertEqual((body["measure"], body["time"]), (2, 0))
+        # Re-writing an already-correct group changes nothing.
+        status, body = self.correct(sid, 1, [60])
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["measure"], body["time"]), (2, 0))
+
+    def test_correction_body_forms_and_validation(self):
+        sid = self.ready_score()
+        self.follow(sid, b"[[60],[70]]")
+        status, body = self.correct(sid, 2, [64])
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["measure"], body["time"]), (2, 0))
+        status, body = self.request(
+            "PUT", "/v1/scores/%s/follow/groups/2" % sid,
+            data=b'{"keys": [62], "revision": 3}',
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["measure"], body["time"]), (1, 4))
+        for bad in (b"[65,65]", b"[]", b"[128]", b'{"keys": "x"}', b"not json"):
+            status, body = self.request(
+                "PUT", "/v1/scores/%s/follow/groups/2" % sid, data=bad
+            )
+            self.assertEqual(status, 422, bad)
+            self.assertIn(body["error"]["code"], ("invalid_group", "invalid_key", "bad_json"))
+        status, body = self.correct(sid, 9, [60])
+        self.assertEqual(status, 404)
+        self.assertEqual(body["error"]["code"], "group_not_found")
+
+    def test_correction_can_conflict_and_be_retried(self):
+        sid = self.ready_score()
+        _, body = self.follow(sid, b"[[60],[70]]")
+        revision = body["revision"]
+        status, body = self.request(
+            "PUT", "/v1/scores/%s/follow/groups/2" % sid,
+            data=json.dumps({"keys": [62], "revision": revision}).encode(),
+        )
+        self.assertEqual(status, 200, body)
+        # The stream moved on: a correction based on the old view is refused.
+        status, body = self.request(
+            "PUT", "/v1/scores/%s/follow/groups/2" % sid,
+            data=json.dumps({"keys": [64], "revision": revision}).encode(),
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"]["code"], "conflict")
+
+    def test_byte_chunked_follow_equals_whole(self):
+        data = b'[[69],[69],[71],[48,72]]'
+        results = []
+        for chunk in (None, 1, 3):
+            sid = self.ready_score()
+            if chunk is None:
+                status, body = self.follow(sid, data)
+            else:
+                body = None
+                for i in range(0, len(data), chunk):
+                    status, body = self.follow(sid, data[i:i + chunk])
+                    self.assertEqual(status, 200, body)
+            status, body = self.request("POST", "/v1/scores/%s/follow/finish" % sid)
+            self.assertEqual(status, 200, body)
+            self.assertTrue(body["complete"])
+            results.append(body)
+        simplified = [
+            (r["state"], r["groups_received"], r.get("measure"), r.get("time"))
+            for r in results
+        ]
+        self.assertEqual(simplified[0], simplified[1])
+        self.assertEqual(simplified[0], simplified[2])
+        self.assertEqual(simplified[0], ("matched", 4, 6, 0))
+
+    def test_error_stops_receiving_but_keeps_the_last_location(self):
+        sid = self.ready_score()
+        status, body = self.follow(sid, b"[[69],[69]")
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["measure"], body["time"]), (4, 4))
+        status, body = self.follow(sid, b",[abc]]")
+        self.assertEqual(status, 422)
+        self.assertEqual(body["error"]["code"], "invalid_group")
+        self.assertEqual(body["error"]["group"], 3)
+        self.assertEqual(body["follow"]["state"], "matched")
+        self.assertEqual(body["follow"]["measure"], 4)
+        # Sticky: nothing more is accepted, the old answer stays available.
+        status, body = self.follow(sid, b",[71]]")
+        self.assertEqual(status, 422)
+        self.assertEqual(body["error"]["code"], "invalid_group")
+        status, body = self.request("POST", "/v1/scores/%s/follow/finish" % sid)
+        self.assertEqual(status, 422)
+        status, body = self.follow_get(sid)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["groups_received"], 2)
+        self.assertEqual((body["measure"], body["time"]), (4, 4))
+
+    def test_incomplete_array_at_finish_keeps_the_location(self):
+        sid = self.ready_score()
+        self.follow(sid, b"[[76],[55]")
+        status, body = self.request("POST", "/v1/scores/%s/follow/finish" % sid)
+        self.assertEqual(status, 422)
+        self.assertEqual(body["error"]["code"], "truncated")
+        self.assertEqual(body["groups_received"], 2)
+        self.assertEqual((body["measure"], body["time"]), (8, 0))
+
+    def test_invalid_utf8_stops_receiving(self):
+        sid = self.ready_score()
+        status, body = self.follow(sid, b"[[60]]")
+        self.assertEqual(status, 200)
+        status, body = self.follow(sid, b",[[\xff]]")
+        self.assertEqual(status, 422)
+        self.assertEqual(body["error"]["code"], "invalid_encoding")
+        self.assertEqual(body["follow"]["groups_received"], 1)
+
+    def test_follow_leaves_the_transport_alone(self):
+        sid = self.ready_score()
+        self.play(sid, 7)
+        _, before = self.request("GET", "/v1/scores/%s/transport" % sid)
+        self.follow(sid, b"[[60],[62],[64]]")
+        self.follow(sid, b",[99]")
+        self.correct(sid, 3, [64])
+        _, after = self.request("GET", "/v1/scores/%s/transport" % sid)
+        self.assertEqual(after, before)
+
+    def test_transport_does_not_change_following(self):
+        sid = self.ready_score()
+        self.follow(sid, b"[[76]]")
+        self.play(sid, 1)
+        self.play(sid, 8)
+        _, body = self.follow_get(sid)
+        self.assertEqual((body["measure"], body["time"]), (7, 2))
+
+
+
 if __name__ == "__main__":
     unittest.main()

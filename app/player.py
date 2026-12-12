@@ -205,6 +205,24 @@ def fresh_measure_events(measure: StoredMeasure) -> List[dict]:
     return events
 
 
+def legato_groups(measure: StoredMeasure, held=None) -> tuple:
+    """Key-down groups of ``measure`` when played legato from the start.
+
+    Returns ``(groups, held_after)``: ``groups`` is a list of
+    ``(time, (key, ...))`` in score order, one entry per instant at which at
+    least one key goes down.  ``held_after`` feeds the next measure, so a tie
+    carried across the barline produces no key-down at time 0.
+    """
+    events, held_after = render_measure_events(
+        measure, held=held or {}, carry_ties=held is not None
+    )
+    groups: Dict[int, Set[int]] = {}
+    for event in events:
+        if event["type"] == "key_down":
+            groups.setdefault(int(event["time"]), set()).add(int(event["midi"]))
+    return [(time, tuple(sorted(keys))) for time, keys in sorted(groups.items())], held_after
+
+
 class Transport:
     """Per-score playback state.
 

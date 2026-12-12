@@ -43,6 +43,10 @@ All endpoints are JSON.  Paths are versioned under `/v1`.
 | `POST` | `/v1/scores/{id}/transport/play` | `{measure: n, mode?: ...}` → events |
 | `POST` | `/v1/scores/{id}/transport/stop` | Release everything held |
 | `GET` | `/v1/scores/{id}/transport` | `position` and `held_keys` |
+| `PUT` | `/v1/scores/{id}/follow` | Append follow-along JSON bytes. Add `?final=1` to close the array |
+| `POST` | `/v1/scores/{id}/follow/finish` | Mark the follow-along JSON array complete (no body) |
+| `GET` | `/v1/scores/{id}/follow` | Groups received and the score location |
+| `PUT` | `/v1/scores/{id}/follow/groups/{n}` | Correct the keys of received group `n` |
 | `DELETE` | `/v1/scores/{id}` | Forget the score and its data |
 
 Measures are addressed by their **1-based position** in the score.
@@ -111,6 +115,108 @@ next measure early cannot interrupt the current playback.
 `reason` on a release explains it: `note_end`, `tie_ended` (a tie ran out at
 the barline), `seek`, `replay`, `stop`.
 
+### Follow-along
+
+A student may start anywhere in the score, so the play request cannot tell
+the page-turner where they are.  The transcription model streams the pressed
+keys instead: a UTF‑8 JSON array of **groups**, each group the array of MIDI
+key numbers pressed at the same instant.  Groups are non-empty, contain no
+duplicate key, and arrive in order.
+
+```bash
+curl -XPUT --data-binary '[[69],[69],[71],[48,72]]' \
+     'localhost:8000/v1/scores/$id/follow?final=1'
+```
+
+```json
+{
+  "score_id": "…",
+  "state": "matched",
+  "groups_received": 4,
+  "next_group": 5,
+  "candidates": 1,
+  "measure": 6,
+  "time": 0,
+  "score_group": 11,
+  "score_group_count": 15,
+  "score_complete": true,
+  "complete": true,
+  "revision": 4
+}
+```
+
+(The example uses the `eight.xml` fixture: its measure 6 begins with the
+chord-like group `[48, 72]`, i.e. two keys struck at once.)
+
+Score groups are the score's own key-down instants, rendered legato from the
+beginning; a group is the set of keys struck together.  Matching is a small
+dynamic program over score positions, so its cost does not depend on how many
+groups have been received.
+
+* The student may start at **any** score group.
+* From there, groups must equal consecutive score groups one for one.
+* **At most one score group may be missed** in the whole performance.
+* Anything received before a group can anchor a plausible start is ignored.
+
+`state` is one of:
+
+| state | meaning |
+| --- | --- |
+| `empty` | no group has arrived yet (`awaiting_group` is the next one) |
+| `matched` | exactly one landing: `measure` (1-based) and `time` (divisions) |
+| `ambiguous` | several landings fit (`candidates`); no position is returned |
+| `mismatch` | no alignment survives: `first_mismatch_group` is the culprit |
+
+`groups_received` is the number of groups stored; `next_group` is the number
+the next group will get.  Receiving continues after a mismatch.
+
+The response to a `PUT` is the location *after* the groups in that request.
+Bytes may be split anywhere (inside a multi-byte character too), and any
+chunking gives the same locations and the same errors.
+
+#### Corrections
+
+A teacher can replace the keys of any group already received:
+
+```bash
+curl -XPUT -H 'Content-Type: application/json' \
+     -d '[71]' localhost:8000/v1/scores/$id/follow/groups/3
+```
+
+The body is `[...]`, `{"keys": [...]}` or `{"keys": [...], "revision": n}`.
+Every stored group — including those received after a mismatch — is
+re-aligned, and the response is the new location.  With `revision` (the value
+`GET /follow` returned) the update is conditional: if a group was appended or
+another correction landed meanwhile, the request answers **409 `conflict`**
+and can be retried against the fresh state.  Without it the correction simply
+wins.  A correction never blocks an upload in progress: groups are stored one
+at a time under one lock, and a partially transmitted group resumes normally.
+
+#### Errors
+
+Encoding problems, malformed JSON, bad key numbers (not integers in `0..127`,
+duplicates, empty groups) and an array left open at `finish` answer **422**
+and stop receiving.  The response still carries the location computed from
+the groups that arrived before the error:
+
+```json
+{
+  "error": {"code": "invalid_group", "message": "…", "group": 3},
+  "follow": {"state": "matched", "groups_received": 2, "measure": 4, "time": 4, …}
+}
+```
+
+The last location also stays available from `GET /follow` and stays
+correctable.  Group numbers in errors count from 1.
+
+Following never touches the transport: the audition position and held keys
+are exactly as playback left them.  `POST /transport/*` likewise does not
+disturb the follow-along state.
+
+Follow data lives in the same per-score SQLite file as the measures; only the
+group in flight and the current alignment are held in memory, so with fixed
+chunk sizes resident memory does not grow with the score or the performance.
+
 ### Errors
 
 Malformed input never discards already-closed measures; they remain listable
@@ -133,9 +239,12 @@ and playable, and `GET /status` reports the error.  Error responses are HTTP
 ### Resource use
 
 Measures are written to a per-score SQLite database (WAL, ~2 MiB page cache)
-and only one measure is held in memory while parsing.  With fixed chunk and
-measure sizes, resident memory does not grow with the number of measures
-(20 000 measures processed with ≈2.7 MB of additional RSS in testing).
+and only one measure is held in memory while parsing.  Follow-along input,
+the score's key-down groups and the alignment frontier live in the same
+database; only the group currently being parsed is buffered.  With fixed
+chunk and measure sizes, resident memory does not grow with the number of
+measures or received groups (20 000 measures processed with ≈2.7 MB of
+additional RSS in testing).
 
 ## Docker
 
