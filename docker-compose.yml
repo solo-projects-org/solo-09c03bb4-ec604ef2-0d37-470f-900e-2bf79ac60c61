@@ -1,0 +1,28 @@
+services:
+  audition:
+    build: .
+    image: musicxml-audition:latest
+    ports:
+      - "${AUDITION_PORT:-8000}:8000"
+    # Per-score SQLite files live here.  A named volume keeps them across
+    # restarts; `docker compose down -v` clears them.
+    volumes:
+      - audition-data:/tmp
+    environment:
+      TMPDIR: /tmp
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import urllib.request, sys
+          sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)
+      interval: 10s
+      timeout: 3s
+      start_period: 3s
+      retries: 3
+
+volumes:
+  audition-data:
